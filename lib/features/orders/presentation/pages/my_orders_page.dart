@@ -104,6 +104,11 @@ class _MyOrdersPageState extends State<MyOrdersPage>
         title: 'My Orders',
         onBack: _onBack,
         actions: <Widget>[
+          TextButton.icon(
+            onPressed: () => context.push('/on-demand-history'),
+            icon: const Icon(Icons.flash_on_rounded, size: 16, color: Colors.white),
+            label: const Text('On-Demand', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13)),
+          ),
           CarroCareCartAction(
             count: _cartCount,
             onTap: () async {

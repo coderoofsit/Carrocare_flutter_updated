@@ -1,24 +1,21 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:carrocare_flutter/core/constants/app_urls.dart';
 import 'package:carrocare_flutter/core/di/injection.dart';
 import 'package:carrocare_flutter/core/maps/google_places_service.dart';
 import 'package:carrocare_flutter/core/network/api_client.dart';
-import 'package:carrocare_flutter/core/network/app_client_headers.dart';
 import 'package:carrocare_flutter/core/theme/app_colors.dart';
 import 'package:carrocare_flutter/core/theme/app_gradients.dart';
 import 'package:carrocare_flutter/core/theme/app_typography.dart';
 import 'package:carrocare_flutter/core/widgets/carro_care_scaffold.dart';
-import 'package:carrocare_flutter/features/checkout/core/checkout_constants.dart';
 import 'package:carrocare_flutter/features/checkout/core/checkout_gst_config.dart';
 import 'package:carrocare_flutter/features/checkout/core/checkout_pricing.dart';
-import 'package:carrocare_flutter/features/checkout/domain/entities/razorpay_price_summary.dart';
-import 'package:carrocare_flutter/features/checkout/domain/repositories/checkout_repository.dart';
-import 'package:carrocare_flutter/features/checkout/presentation/services/checkout_navigation.dart';
 import 'package:carrocare_flutter/features/checkout/presentation/services/razorpay_checkout_service.dart';
-import 'package:carrocare_flutter/features/checkout/presentation/widgets/razorpay_price_summary_sheet.dart';
 import 'package:carrocare_flutter/features/door_step/data/datasources/door_step_remote_data_source.dart';
 import 'package:carrocare_flutter/features/door_step/domain/entities/doorstep_package.dart';
 import 'package:carrocare_flutter/features/door_step/domain/entities/doorstep_payment_mode.dart';
+import 'package:carrocare_flutter/features/door_step/presentation/pages/on_demand_tracking_page.dart';
 import 'package:carrocare_flutter/features/internal_wash/presentation/constants/preferred_time_slots.dart';
 import 'package:carrocare_flutter/features/vehicles/data/repositories/vehicles_repository.dart';
 import 'package:carrocare_flutter/features/vehicles/domain/entities/vehicle_item.dart';
@@ -36,12 +33,20 @@ class _DoorstepDraft {
     required this.timeSlot,
     required this.paymentMode,
     required this.addOns,
+    this.useCurrentLocation = false,
+    this.selectedAddress = '',
+    this.selectedLat,
+    this.selectedLng,
   });
 
   final DateTime date;
   final String timeSlot;
   final DoorstepPaymentMode paymentMode;
   final List<DoorstepAddOn> addOns;
+  final bool useCurrentLocation;
+  final String selectedAddress;
+  final double? selectedLat;
+  final double? selectedLng;
 }
 
 class _DoorstepServiceImage extends StatelessWidget {
@@ -126,6 +131,7 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
   String _currentLocationLabel = '';
   List<PlaceSuggestion> _searchSuggestions = <PlaceSuggestion>[];
   bool _searchingPlaces = false;
+  Map<String, dynamic>? _pendingPaymentBooking;
 
   @override
   void initState() {
@@ -134,6 +140,42 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     _initLocation();
     _loadVehicles();
     _loadPackages();
+    _checkPendingPayment();
+  }
+
+  Future<void> _checkPendingPayment() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final customerId = prefs.getString('customer_id') ?? '';
+      if (customerId.isEmpty) return;
+
+      final res = await sl<ApiClient>().dio.get<dynamic>(
+        '${AppUrls.apiHost}/api/customer/on-demand/active',
+        queryParameters: {'customer_id': customerId},
+      );
+      if (!mounted) return;
+      dynamic data = res.data;
+      if (data is String) {
+        try {
+          data = jsonDecode(data);
+        } catch (_) {}
+      }
+      if (data is Map && data['has_active_booking'] == true && data['booking'] != null) {
+        final booking = Map<String, dynamic>.from(data['booking'] as Map);
+        if (booking['is_payment_pending'] == true ||
+            (booking['booking_status'] == 'completed' &&
+                booking['payment_status'] == 'pending' &&
+                booking['payment_mode'] == 'online')) {
+          setState(() {
+            _pendingPaymentBooking = booking;
+          });
+          return;
+        }
+      }
+      setState(() {
+        _pendingPaymentBooking = null;
+      });
+    } catch (_) {}
   }
 
   void _onSearchFieldChanged() {
@@ -196,29 +238,10 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     }
   }
 
-  String _orderMessage(Map<String, dynamic> data) {
-    final code = (data['code'] ?? '').toString();
-    if (code == '200' ||
-        (data['message'] ?? '').toString().toLowerCase() == 'success' ||
-        (data['status'] ?? '').toString().toLowerCase() == 'success') {
-      return (data['result'] ?? data['message'] ?? 'Order placed successfully')
-          .toString();
-    }
-    throw Exception(
-      (data['result'] ?? data['message'] ?? 'Order failed').toString(),
-    );
-  }
-
   void _showMessage(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
-  }
-
-  void _navigateToOrdersAfterSuccess(String message) {
-    if (!mounted) return;
-    _showMessage(message);
-    goToPaymentSuccess(GoRouter.of(context));
   }
 
   void _syncSearchField(String label) {
@@ -398,6 +421,7 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     await Future.wait(<Future<void>>[
       _loadVehicles(isRefresh: true),
       _loadPackages(),
+      _checkPendingPayment(),
     ]);
   }
 
@@ -473,6 +497,9 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
         package: package,
         addOns: addOns,
         vehicle: _selectedVehicle!,
+        currentLocationLabel: _currentLocationLabel,
+        currentLat: _latitude,
+        currentLng: _longitude,
       ),
     );
     if (draft == null || !mounted) return;
@@ -486,7 +513,9 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
         package: package,
         draft: draft,
         vehicle: _selectedVehicle!,
-        address: _bookingAddressForVehicle(_selectedVehicle!),
+        address: draft.selectedAddress.isNotEmpty
+            ? draft.selectedAddress
+            : _bookingAddressForVehicle(_selectedVehicle!),
       ),
     );
     if (shouldSubmit != true || !mounted) return;
@@ -504,10 +533,10 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       (sum, addOn) => sum + addOn.price,
     );
     final inclusiveTotal = package.price + addOnTotal;
-    final breakdown = CheckoutPricing.breakdownFromInclusive(
-      inclusiveTotal,
-      gstPercent,
-    );
+    final int subTotalInt = gstPercent > 0
+        ? ((inclusiveTotal * 100) / (100 + gstPercent)).round()
+        : inclusiveTotal;
+    final int gstAmountInt = inclusiveTotal - subTotalInt;
     final serviceNames = <String>[
       package.name,
       ...draft.addOns.map((addOn) => addOn.title),
@@ -521,10 +550,10 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       'packAmount': '$inclusiveTotal',
       'vehicleId': _selectedVehicle!.id,
       'serviceType': serviceType,
-      'subTotal': CheckoutPricing.moneyString(breakdown.subTotal),
+      'subTotal': '$subTotalInt',
       'gst': '$gstPercent',
-      'gstAmount': CheckoutPricing.moneyString(breakdown.gstAmount),
-      'totalAmount': '${breakdown.total}',
+      'gstAmount': '$gstAmountInt',
+      'totalAmount': '$inclusiveTotal',
       'scheduleDate': scheduleDate,
       'scheduleTime': draft.timeSlot,
       'address': _bookingAddressForVehicle(_selectedVehicle!),
@@ -532,118 +561,106 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       'longitude': '${_longitude ?? 0}',
     };
 
+    if (_pendingPaymentBooking != null) {
+      if (!mounted) return;
+      final dueAmount = (_pendingPaymentBooking!['total_amount'] as num?)?.toDouble() ?? 0.0;
+      final dueTitle = _pendingPaymentBooking!['service_title']?.toString() ?? 'Doorstep Wash';
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          title: const Text('Pending Payment Due', style: TextStyle(fontWeight: FontWeight.w700)),
+          content: Text(
+            'Payment of ₹${dueAmount.toStringAsFixed(0)} is pending for your previous doorstep wash ($dueTitle). Please clear it before booking a new service.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () {
+                Navigator.pop(ctx);
+                context.push(
+                  '/on-demand-tracking',
+                  extra: OnDemandTrackingArgs(
+                    bookingId: _pendingPaymentBooking!['booking_id'].toString(),
+                    orderId: _pendingPaymentBooking!['order_id'].toString(),
+                    serviceTitle: dueTitle,
+                    totalAmount: dueAmount,
+                  ),
+                );
+              },
+              style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFFEA580C)),
+              child: const Text('Pay Now', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
     setState(() => _placingOrder = true);
     try {
-      if (draft.paymentMode == DoorstepPaymentMode.cod) {
-        final data = await _remote.saveDoorstepCodOrder(
-          customerId: orderFields['customerId']!,
-          token: orderFields['token']!,
-          packType: orderFields['packType']!,
-          packAmount: orderFields['packAmount']!,
-          vehicleId: orderFields['vehicleId']!,
-          serviceType: orderFields['serviceType']!,
-          subTotal: orderFields['subTotal']!,
-          gst: orderFields['gst']!,
-          gstAmount: orderFields['gstAmount']!,
-          totalAmount: orderFields['totalAmount']!,
-          scheduleDate: orderFields['scheduleDate']!,
-          scheduleTime: orderFields['scheduleTime']!,
-          address: orderFields['address']!,
-          latitude: orderFields['latitude']!,
-          longitude: orderFields['longitude']!,
-        );
-        if (!mounted) return;
-        _navigateToOrdersAfterSuccess(_orderMessage(data));
-        return;
-      }
+      const paymentModeStr = 'online';
+      final effectiveAddress = draft.selectedAddress.isNotEmpty
+          ? draft.selectedAddress
+          : orderFields['address']!;
+      final effectiveLat = draft.selectedLat ?? _latitude ?? 13.0827;
+      final effectiveLng = draft.selectedLng ?? _longitude ?? 80.2707;
 
-      final email = prefs.getString('email') ?? '';
-      final mobile =
-          prefs.getString('mobile') ?? prefs.getString('usermobile') ?? '';
-      final priceSummary = RazorpayPriceSummary.fromInclusive(
-        serviceLabel: serviceType,
-        inclusiveTotal: inclusiveTotal,
-        gstPercent: gstPercent,
-      );
-      String? successMessage;
-      final confirmed = await showRazorpayPriceSummarySheet(
-        context: context,
-        summary: priceSummary,
-        onConfirmPay: () async {
-          final repo = sl<CheckoutRepository>();
-          final keys = await repo.getRazorpayKeys();
-          // No Razorpay order + temp_order means no payment: the server must
-          // be able to finish the order if the app dies after paying.
-          final session = await repo.prepareDirectCheckout(
-            amount: '${breakdown.total}',
-            customerId: orderFields['customerId']!,
-            token: orderFields['token']!,
-            vehicleId: orderFields['vehicleId']!,
-            tempOrderFields: <String, String>{
-              'pack_type': orderFields['packType']!,
-              'pack_amount': orderFields['packAmount']!,
-              'service_type': orderFields['serviceType']!,
-              'sub_tot_amt': orderFields['subTotal']!,
-              'gst': orderFields['gst']!,
-              'gst_amount': orderFields['gstAmount']!,
-              'tot_amt': orderFields['totalAmount']!,
-              'schedule_date': orderFields['scheduleDate']!,
-              'schedule_time': orderFields['scheduleTime']!,
-              'address': orderFields['address']!,
-              'latitude': orderFields['latitude']!,
-              'longitude': orderFields['longitude']!,
-              'success_action': CheckoutConstants.actionOneTime,
-            },
-          );
-          if (!mounted) return;
-          final paymentId = await _razorpay.openAndWait(
-            keyId: keys.keyId,
-            amountPaise: breakdown.total * 100,
-            description: orderFields['packType']!,
-            email: email,
-            contact: mobile,
-            orderId: session.razorpayOrderId,
-            priceSummary: priceSummary,
-            extraNotes: session.razorpayNotes(
-              customerId: orderFields['customerId']!,
-              vehicleId: orderFields['vehicleId']!,
-              appVersion: AppClientHeaders.versionTag,
-            ),
-          );
-          try {
-            final data = await _remote.saveDoorstepOnlineOrder(
-              paymentId: paymentId,
-              customerId: orderFields['customerId']!,
-              token: orderFields['token']!,
-              packType: orderFields['packType']!,
-              packAmount: orderFields['packAmount']!,
-              vehicleId: orderFields['vehicleId']!,
-              serviceType: orderFields['serviceType']!,
-              subTotal: orderFields['subTotal']!,
-              gst: orderFields['gst']!,
-              gstAmount: orderFields['gstAmount']!,
-              totalAmount: orderFields['totalAmount']!,
-              scheduleDate: orderFields['scheduleDate']!,
-              scheduleTime: orderFields['scheduleTime']!,
-              address: orderFields['address']!,
-              latitude: orderFields['latitude']!,
-              longitude: orderFields['longitude']!,
-              razorpayOrderId: session.razorpayOrderId,
-            );
-            successMessage = _orderMessage(data);
-          } catch (e) {
-            // Payment is already captured; the webhook finishes the order from
-            // temp_order, so close the sheet instead of re-offering "Pay".
-            debugPrint('[doorstep][online] save failed after payment: $e');
-            successMessage = CheckoutConstants.paymentReceivedPendingMessage;
-          }
+      final onDemandRes = await sl<ApiClient>().dio.post<dynamic>(
+        '${AppUrls.apiHost}/api/customer/on-demand/book',
+        data: <String, dynamic>{
+          'customer_id': orderFields['customerId'],
+          'service_type': orderFields['serviceType'],
+          'package_type': package.name,
+          'service_title': orderFields['packType'],
+          'vehicle_id': orderFields['vehicleId'],
+          'customer_lat': effectiveLat,
+          'customer_lng': effectiveLng,
+          'address': effectiveAddress,
+          'total_amount': inclusiveTotal,
+          'payment_mode': paymentModeStr,
         },
       );
       if (!mounted) return;
-      if (confirmed) {
-        _navigateToOrdersAfterSuccess(
-          successMessage ?? 'Order placed successfully',
+      Map<String, dynamic>? resData;
+      if (onDemandRes.data is Map<String, dynamic>) {
+        resData = onDemandRes.data as Map<String, dynamic>;
+      } else if (onDemandRes.data is Map) {
+        resData = Map<String, dynamic>.from(onDemandRes.data as Map);
+      } else if (onDemandRes.data is String &&
+          (onDemandRes.data as String).isNotEmpty) {
+        try {
+          final decoded = jsonDecode(onDemandRes.data as String);
+          if (decoded is Map<String, dynamic>) resData = decoded;
+          else if (decoded is Map) {
+            resData = Map<String, dynamic>.from(decoded);
+          }
+        } catch (_) {}
+      }
+      if (resData != null &&
+          (resData['booking_id'] != null ||
+              resData['status'] == 'success')) {
+        final bId = resData['booking_id']?.toString() ?? '';
+        final oId = resData['order_id']?.toString() ?? '';
+        context.push(
+          '/on-demand-tracking',
+          extra: OnDemandTrackingArgs(
+            bookingId: bId,
+            orderId: oId,
+            serviceTitle: orderFields['packType']!,
+            totalAmount: inclusiveTotal.toDouble(),
+          ),
         );
+        return;
+      } else {
+        final msg = resData?['message']?.toString() ??
+            resData?['result']?.toString() ??
+            'Unable to place on-demand booking. Please try again.';
+        _showMessage(msg);
+        return;
       }
     } catch (e) {
       if (!mounted) return;
@@ -653,6 +670,93 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
         setState(() => _placingOrder = false);
       }
     }
+  }
+
+  Widget _buildPendingPaymentAlert() {
+    if (_pendingPaymentBooking == null) return const SizedBox.shrink();
+    final amount = (_pendingPaymentBooking!['total_amount'] as num?)?.toDouble() ?? 0.0;
+    final title = _pendingPaymentBooking!['service_title']?.toString() ?? 'Doorstep Wash';
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(14, 10, 14, 0),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: const Color(0xFFFFF7ED),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFF97316), width: 1.5),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFFF97316).withValues(alpha: 0.1),
+            blurRadius: 10,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: const BoxDecoration(
+              color: Color(0xFFFFEDD5),
+              shape: BoxShape.circle,
+            ),
+            child: const Icon(Icons.warning_amber_rounded, color: Color(0xFFEA580C), size: 22),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'PAYMENT DUE',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    color: Color(0xFFEA580C),
+                  ),
+                ),
+                Text(
+                  '$title • ₹${amount.toStringAsFixed(0)}',
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: Color(0xFF9A3412),
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(height: 2),
+                const Text(
+                  'Please clear previous bill before new booking.',
+                  style: TextStyle(fontSize: 11, color: Color(0xFFC2410C)),
+                ),
+              ],
+            ),
+          ),
+          ElevatedButton(
+            onPressed: () async {
+              await context.push(
+                '/on-demand-tracking',
+                extra: OnDemandTrackingArgs(
+                  bookingId: _pendingPaymentBooking!['booking_id'].toString(),
+                  orderId: _pendingPaymentBooking!['order_id'].toString(),
+                  serviceTitle: title,
+                  totalAmount: amount,
+                ),
+              );
+              _checkPendingPayment();
+            },
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFEA580C),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              minimumSize: Size.zero,
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
+            ),
+            child: const Text('Pay Now', style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w700)),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -671,6 +775,7 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       body: Column(
         children: <Widget>[
           if (_placingOrder) const LinearProgressIndicator(minHeight: 2),
+          _buildPendingPaymentAlert(),
           Expanded(
             child: RefreshIndicator(
               color: AppColors.primary,
@@ -1817,11 +1922,17 @@ class _OrderDetailsSheet extends StatefulWidget {
     required this.package,
     required this.addOns,
     required this.vehicle,
+    this.currentLocationLabel = '',
+    this.currentLat,
+    this.currentLng,
   });
 
   final DoorstepPackage package;
   final List<DoorstepAddOn> addOns;
   final VehicleItem vehicle;
+  final String currentLocationLabel;
+  final double? currentLat;
+  final double? currentLng;
 
   @override
   State<_OrderDetailsSheet> createState() => _OrderDetailsSheetState();
@@ -1832,7 +1943,8 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
 
   late DateTime _selectedDate;
   String? _selectedTime;
-  DoorstepPaymentMode _paymentMode = DoorstepPaymentMode.cod;
+  final DoorstepPaymentMode _paymentMode = DoorstepPaymentMode.online;
+  bool _useCurrentLocation = false;
 
   @override
   void initState() {
@@ -1848,6 +1960,18 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
       _scheduleDayCount,
       (index) => DateTime.now().add(Duration(days: index)),
     );
+
+    final vehicleAddressParts = <String>[
+      widget.vehicle.apartmentName,
+      widget.vehicle.parkingArea,
+      widget.vehicle.parkingLotNo,
+    ].where((value) => value.trim().isNotEmpty).toList();
+    final savedVehicleAddress = vehicleAddressParts.isNotEmpty
+        ? vehicleAddressParts.join(', ')
+        : 'Registered vehicle parking location';
+    final currentGpsAddress = widget.currentLocationLabel.isNotEmpty
+        ? widget.currentLocationLabel
+        : 'Current device GPS location';
 
     return _BottomSheetContainer(
       child: SingleChildScrollView(
@@ -2020,6 +2144,121 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
             ),
             const SizedBox(height: 16),
             Text(
+              'Vehicle Location for Service',
+              style: AppTypography.quicksand(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                color: AppColors.grey800,
+              ),
+            ),
+            const SizedBox(height: 8),
+            InkWell(
+              onTap: () => setState(() => _useCurrentLocation = false),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: !_useCurrentLocation ? const Color(0xFFF0FDF4) : AppColors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: !_useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey300,
+                    width: !_useCurrentLocation ? 1.5 : 1.0,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      !_useCurrentLocation ? Icons.radio_button_checked : Icons.radio_button_off,
+                      color: !_useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey400,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 10),
+                    const Icon(Icons.directions_car_rounded, size: 20, color: Color(0xFF166534)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Vehicle Registered Address',
+                            style: AppTypography.quicksand(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.grey900,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            savedVehicleAddress,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.dmSans(
+                              fontSize: 12,
+                              color: AppColors.grey600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            InkWell(
+              onTap: () => setState(() => _useCurrentLocation = true),
+              borderRadius: BorderRadius.circular(12),
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: _useCurrentLocation ? const Color(0xFFF0FDF4) : AppColors.white,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: _useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey300,
+                    width: _useCurrentLocation ? 1.5 : 1.0,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      _useCurrentLocation ? Icons.radio_button_checked : Icons.radio_button_off,
+                      color: _useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey400,
+                      size: 20,
+                    ),
+                    const SizedBox(width: 10),
+                    const Icon(Icons.my_location_rounded, size: 20, color: Color(0xFF166534)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'My Current Location (GPS)',
+                            style: AppTypography.quicksand(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.grey900,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            currentGpsAddress,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: AppTypography.dmSans(
+                              fontSize: 12,
+                              color: AppColors.grey600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
               'Selected Services',
               style: AppTypography.quicksand(
                 fontSize: 15,
@@ -2050,35 +2289,48 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
               ),
             ),
             const SizedBox(height: 16),
-            Text(
-              'Payment Mode',
-              style: AppTypography.quicksand(
-                fontSize: 15,
-                fontWeight: FontWeight.w700,
-                color: AppColors.grey800,
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0FDF4),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFF86EFAC)),
               ),
-            ),
-            const SizedBox(height: 10),
-            Row(
-              children: <Widget>[
-                Expanded(
-                  child: _PaymentModeButton(
-                    label: 'Online',
-                    selected: _paymentMode == DoorstepPaymentMode.online,
-                    onTap: () =>
-                        setState(() => _paymentMode = DoorstepPaymentMode.online),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(
+                    Icons.verified_user_outlined,
+                    color: Color(0xFF16A34A),
+                    size: 22,
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _PaymentModeButton(
-                    label: 'COD',
-                    selected: _paymentMode == DoorstepPaymentMode.cod,
-                    onTap: () =>
-                        setState(() => _paymentMode = DoorstepPaymentMode.cod),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Zero Upfront Charge',
+                          style: AppTypography.quicksand(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: const Color(0xFF166534),
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          'No payment required now. You only pay ₹$inclusiveTotal online after a nearby partner accepts your request. If no partner accepts, you are not charged.',
+                          style: AppTypography.dmSans(
+                            fontSize: 12,
+                            color: const Color(0xFF15803D),
+                            height: 1.35,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
             const SizedBox(height: 16),
             SizedBox(
@@ -2093,6 +2345,10 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
                           timeSlot: _selectedTime!,
                           paymentMode: _paymentMode,
                           addOns: widget.addOns,
+                          useCurrentLocation: _useCurrentLocation,
+                          selectedAddress: _useCurrentLocation ? currentGpsAddress : savedVehicleAddress,
+                          selectedLat: _useCurrentLocation ? widget.currentLat : null,
+                          selectedLng: _useCurrentLocation ? widget.currentLng : null,
                         ),
                       ),
                 style: FilledButton.styleFrom(
@@ -2138,9 +2394,12 @@ class _OrderPreviewSheet extends StatelessWidget {
     final inclusiveTotal = package.price +
         draft.addOns.fold<int>(0, (sum, addOn) => sum + addOn.price);
     const gstPercent = CheckoutGstConfig.defaultGstPercent;
-    final breakdown = CheckoutPricing.breakdownFromInclusive(
-      inclusiveTotal,
-      gstPercent,
+    final int subTotalInt = ((inclusiveTotal * 100) / (100 + gstPercent)).round();
+    final int gstAmountInt = inclusiveTotal - subTotalInt;
+    final breakdown = (
+      total: inclusiveTotal,
+      subTotal: subTotalInt.toDouble(),
+      gstAmount: gstAmountInt.toDouble(),
     );
 
     return _BottomSheetContainer(
@@ -2243,12 +2502,10 @@ class _OrderPreviewSheet extends StatelessWidget {
                     value: draft.timeSlot,
                   ),
                   const SizedBox(height: 16),
-                  _DetailRow(
+                  const _DetailRow(
                     icon: Icons.payments_outlined,
                     label: 'Payment',
-                    value: draft.paymentMode == DoorstepPaymentMode.cod
-                        ? 'Cash on Delivery'
-                        : 'Online Payment',
+                    value: 'Online (Pay after partner accepts)',
                   ),
                   const SizedBox(height: 16),
                   _DetailRow(
@@ -2292,7 +2549,32 @@ class _OrderPreviewSheet extends StatelessWidget {
                 ],
               ),
             ),
-            const SizedBox(height: 20),
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0FDF4),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: const Color(0xFFBBF7D0)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(Icons.shield_outlined, size: 16, color: Color(0xFF15803D)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Zero charge upfront. You only pay ₹${breakdown.total} online once a nearby partner accepts.',
+                      style: AppTypography.dmSans(
+                        fontSize: 12,
+                        color: const Color(0xFF15803D),
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 14),
             SizedBox(
               width: double.infinity,
               child: FilledButton(
@@ -2303,7 +2585,7 @@ class _OrderPreviewSheet extends StatelessWidget {
                   padding: const EdgeInsets.symmetric(vertical: 16),
                 ),
                 child: Text(
-                  'Confirm & Book  ₹${breakdown.total}',
+                  'Confirm Request  •  ₹${breakdown.total}',
                   style: AppTypography.quicksand(
                     fontSize: 18,
                     fontWeight: FontWeight.w700,

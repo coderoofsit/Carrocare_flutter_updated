@@ -1,5 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:carrocare_flutter/core/constants/app_urls.dart';
+import 'package:carrocare_flutter/core/di/injection.dart';
+import 'package:carrocare_flutter/core/network/api_client.dart';
 import 'package:carrocare_flutter/core/theme/app_colors.dart';
 import 'package:carrocare_flutter/core/theme/app_decorations.dart';
 import 'package:carrocare_flutter/core/theme/app_typography.dart';
@@ -9,7 +13,8 @@ import 'package:carrocare_flutter/core/widgets/app_bottom_nav.dart';
 import 'package:carrocare_flutter/core/widgets/carro_care_app_bar.dart';
 import 'package:carrocare_flutter/core/widgets/home_shell.dart';
 import 'package:carrocare_flutter/features/checkout/data/local/cart_local_storage.dart';
-import 'package:carrocare_flutter/features/door_step/presentation/pages/door_step_coming_soon_page.dart';
+import 'package:carrocare_flutter/features/door_step/presentation/pages/door_step_service_page.dart';
+import 'package:carrocare_flutter/features/door_step/presentation/pages/on_demand_tracking_page.dart';
 import 'package:carrocare_flutter/features/internal_wash/presentation/widgets/internal_wash_overlays.dart';
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
@@ -22,7 +27,7 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final PageController _sliderController = PageController();
   Timer? _bannerTimer;
   int _currentBannerIndex = 0;
@@ -31,6 +36,7 @@ class _HomePageState extends State<HomePage> {
   int _cartCount = 0;
   bool _showInternalWashOverlay = false;
   final CartLocalStorage _cartStorage = CartLocalStorage();
+  Map<String, dynamic>? _activeBooking;
 
   final List<String> _banners = <String>[
     'assets/images/slide_1.jpg',
@@ -41,9 +47,48 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadUserName();
     _loadCartCount();
+    _checkActiveBooking();
     _startAutoBannerScroll();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _checkActiveBooking();
+      _loadCartCount();
+    }
+  }
+
+  Future<void> _checkActiveBooking() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final customerId = prefs.getString('customer_id') ?? '';
+      if (customerId.isEmpty) return;
+
+      final res = await sl<ApiClient>().dio.get<dynamic>(
+        '${AppUrls.apiHost}/api/customer/on-demand/active',
+        queryParameters: {'customer_id': customerId},
+      );
+      if (!mounted) return;
+      dynamic data = res.data;
+      if (data is String) {
+        try {
+          data = jsonDecode(data);
+        } catch (_) {}
+      }
+      if (data is Map && data['has_active_booking'] == true && data['booking'] != null) {
+        setState(() {
+          _activeBooking = Map<String, dynamic>.from(data['booking'] as Map);
+        });
+      } else {
+        setState(() {
+          _activeBooking = null;
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadCartCount() async {
@@ -73,6 +118,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _bannerTimer?.cancel();
     _sliderController.dispose();
     super.dispose();
@@ -85,12 +131,15 @@ class _HomePageState extends State<HomePage> {
       context.push('/apartment-service');
     } else if (id == 'doorstep_service') {
       if (!mounted) return;
-      // Coming soon — open placeholder directly (avoids stale GoRouter cache).
       await Navigator.of(context).push<void>(
         MaterialPageRoute<void>(
-          builder: (_) => const DoorStepComingSoonPage(),
+          builder: (_) => const DoorStepServicePage(),
         ),
       );
+      _checkActiveBooking();
+    } else if (id == 'on_demand_history') {
+      await context.push('/on-demand-history');
+      _checkActiveBooking();
     } else if (id == 'daily_car_wash') {
       if (!await ProfileGate.ensureApartmentProfile(context)) return;
       if (!mounted) return;
@@ -149,6 +198,7 @@ class _HomePageState extends State<HomePage> {
               currentIndex: _currentBannerIndex,
               onPageChanged: (i) => setState(() => _currentBannerIndex = i),
             ),
+            _buildActiveBookingBanner(),
             const SizedBox(height: 16),
             _QuickAccessRow(
               onOrdersTap: () => context.push('/my-orders'),
@@ -182,6 +232,11 @@ class _HomePageState extends State<HomePage> {
                   id: 'doorstep_service',
                   title: 'Door Step Service',
                   imageAsset: 'assets/images/doorstep_service.png',
+                ),
+                _ServiceCardData(
+                  id: 'on_demand_history',
+                  title: 'On-Demand History',
+                  imageAsset: 'assets/images/orders.png',
                 ),
               ],
               onTap: _onServiceTap,
@@ -251,6 +306,196 @@ class _HomePageState extends State<HomePage> {
             label: 'Wash Details',
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildActiveBookingBanner() {
+    if (_activeBooking == null) return const SizedBox.shrink();
+
+    final status = _activeBooking!['booking_status']?.toString() ?? 'searching';
+    final serviceTitle = _activeBooking!['service_title']?.toString() ?? 'Doorstep Wash';
+    final startOtp = _activeBooking!['start_otp']?.toString();
+    final partner = _activeBooking!['partner'] as Map<String, dynamic>?;
+    final partnerName = partner?['name']?.toString();
+    final totalAmount = (_activeBooking!['total_amount'] as num?)?.toDouble() ?? 0.0;
+    final paymentStatus = _activeBooking!['payment_status']?.toString().toLowerCase() ?? 'pending';
+    final paymentMode = _activeBooking!['payment_mode']?.toString().toLowerCase() ?? 'online';
+    final isPendingPayment = _activeBooking!['is_payment_pending'] == true ||
+        (status == 'completed' && paymentStatus == 'pending' && paymentMode == 'online');
+
+    String statusText;
+    Color statusBg;
+    Color statusColor;
+    IconData iconData;
+
+    if (isPendingPayment) {
+      statusText = '⚠️ Payment Due: ₹${totalAmount.toStringAsFixed(0)}';
+      statusBg = const Color(0xFFFFF7ED);
+      statusColor = const Color(0xFFC2410C);
+      iconData = Icons.payment_rounded;
+    } else {
+      switch (status) {
+        case 'searching':
+          statusText = 'Searching for nearby partner...';
+          statusBg = const Color(0xFFFEF3C7);
+          statusColor = const Color(0xFFB45309);
+          iconData = Icons.radar_rounded;
+          break;
+        case 'assigned':
+        case 'on_the_way':
+          statusText = partnerName != null ? '$partnerName is en route' : 'Partner en route';
+          statusBg = const Color(0xFFDCFCE7);
+          statusColor = const Color(0xFF15803D);
+          iconData = Icons.directions_car_filled_rounded;
+          break;
+        case 'arrived':
+          statusText = 'Partner Arrived! Share OTP to start';
+          statusBg = const Color(0xFFDCFCE7);
+          statusColor = const Color(0xFF15803D);
+          iconData = Icons.pin_drop_rounded;
+          break;
+        case 'in_progress':
+          statusText = 'Service in Progress 🚗✨';
+          statusBg = const Color(0xFFE0E7FF);
+          statusColor = const Color(0xFF4338CA);
+          iconData = Icons.local_car_wash_rounded;
+          break;
+        default:
+          statusText = 'Active Service';
+          statusBg = AppColors.primaryTint;
+          statusColor = AppColors.primary;
+          iconData = Icons.car_repair_rounded;
+      }
+    }
+
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: isPendingPayment ? const Color(0xFFF97316) : AppColors.primary.withValues(alpha: 0.35),
+          width: 1.5,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: isPendingPayment
+                ? const Color(0xFFF97316).withValues(alpha: 0.12)
+                : AppColors.primary.withValues(alpha: 0.08),
+            blurRadius: 16,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: () async {
+            await context.push(
+              '/on-demand-tracking',
+              extra: OnDemandTrackingArgs(
+                bookingId: _activeBooking!['booking_id'].toString(),
+                orderId: _activeBooking!['order_id'].toString(),
+                serviceTitle: serviceTitle,
+                totalAmount: totalAmount,
+              ),
+            );
+            _checkActiveBooking();
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.all(8),
+                      decoration: BoxDecoration(
+                        color: isPendingPayment ? const Color(0xFFFFEDD5) : AppColors.primaryTint,
+                        shape: BoxShape.circle,
+                      ),
+                      child: Icon(
+                        iconData,
+                        color: isPendingPayment ? const Color(0xFFEA580C) : AppColors.primary,
+                        size: 22,
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            isPendingPayment ? 'PAYMENT DUE' : 'ACTIVE ON-DEMAND SERVICE',
+                            style: AppTypography.quicksand(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w800,
+                              color: isPendingPayment ? const Color(0xFFEA580C) : AppColors.primary,
+                            ),
+                          ),
+                          Text(
+                            serviceTitle,
+                            style: AppTypography.quicksand(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.grey900,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.arrow_forward_ios_rounded, size: 16, color: AppColors.grey400),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: statusBg,
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        statusText,
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: statusColor),
+                      ),
+                    ),
+                    const Spacer(),
+                    if (!isPendingPayment && startOtp != null && startOtp.isNotEmpty) ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFFEF3C7),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: const Color(0xFFF59E0B)),
+                        ),
+                        child: Text(
+                          'OTP: $startOtp',
+                          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: Color(0xFFB45309)),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    Text(
+                      isPendingPayment ? 'Pay Now →' : 'Track →',
+                      style: AppTypography.quicksand(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: isPendingPayment ? const Color(0xFFEA580C) : AppColors.primary,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }

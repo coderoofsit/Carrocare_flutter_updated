@@ -150,6 +150,11 @@ class _MainProfilePageState extends State<MainProfilePage> {
                             ),
                             _MenuRow(
                               iconAsset: 'assets/vectors/ic_orders_24.svg',
+                              title: 'On-Demand History',
+                              onTap: () => context.push('/on-demand-history'),
+                            ),
+                            _MenuRow(
+                              iconAsset: 'assets/vectors/ic_orders_24.svg',
                               title: 'Wash Details',
                               onTap: () =>
                                   context.push('/customer-wash-schedule'),
