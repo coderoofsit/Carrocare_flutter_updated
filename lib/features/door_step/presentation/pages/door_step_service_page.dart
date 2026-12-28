@@ -1,9 +1,7 @@
-import 'dart:async';
 import 'dart:convert';
 
 import 'package:carrocare_flutter/core/constants/app_urls.dart';
 import 'package:carrocare_flutter/core/di/injection.dart';
-import 'package:carrocare_flutter/core/maps/google_places_service.dart';
 import 'package:carrocare_flutter/core/network/api_client.dart';
 import 'package:carrocare_flutter/core/theme/app_colors.dart';
 import 'package:carrocare_flutter/core/theme/app_gradients.dart';
@@ -17,15 +15,36 @@ import 'package:carrocare_flutter/features/door_step/domain/entities/doorstep_pa
 import 'package:carrocare_flutter/features/door_step/domain/entities/doorstep_payment_mode.dart';
 import 'package:carrocare_flutter/features/door_step/presentation/pages/on_demand_tracking_page.dart';
 import 'package:carrocare_flutter/features/internal_wash/presentation/constants/preferred_time_slots.dart';
+import 'package:carrocare_flutter/features/vehicles/core/vehicle_category_utils.dart';
 import 'package:carrocare_flutter/features/vehicles/data/repositories/vehicles_repository.dart';
+import 'package:carrocare_flutter/features/vehicles/domain/entities/add_vehicle_args.dart';
 import 'package:carrocare_flutter/features/vehicles/domain/entities/vehicle_item.dart';
 import 'package:flutter/material.dart';
-import 'package:geocoding/geocoding.dart';
-import 'package:geolocator/geolocator.dart';
 import 'package:go_router/go_router.dart';
-import 'package:google_maps_flutter/google_maps_flutter.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+enum _PackageSheetAction { confirm, addVehicle }
+
+bool _isBikeVehicle(VehicleItem vehicle) =>
+    normalizeVehicleCategory(vehicle.category) == 'bike' ||
+    normalizeVehicleCategory(vehicle.vehicleType) == 'bike';
+
+bool _vehicleMatchesCategory(
+  VehicleItem vehicle,
+  DoorstepCatalogCategory category,
+) {
+  switch (category) {
+    case DoorstepCatalogCategory.bikeWash:
+      return _isBikeVehicle(vehicle);
+    case DoorstepCatalogCategory.carWash:
+    case DoorstepCatalogCategory.waxing:
+    case DoorstepCatalogCategory.acVent:
+      return !_isBikeVehicle(vehicle);
+    case DoorstepCatalogCategory.all:
+      return true;
+  }
+}
 
 class _DoorstepDraft {
   const _DoorstepDraft({
@@ -33,20 +52,14 @@ class _DoorstepDraft {
     required this.timeSlot,
     required this.paymentMode,
     required this.addOns,
-    this.useCurrentLocation = false,
     this.selectedAddress = '',
-    this.selectedLat,
-    this.selectedLng,
   });
 
   final DateTime date;
   final String timeSlot;
   final DoorstepPaymentMode paymentMode;
   final List<DoorstepAddOn> addOns;
-  final bool useCurrentLocation;
   final String selectedAddress;
-  final double? selectedLat;
-  final double? selectedLng;
 }
 
 class _DoorstepServiceImage extends StatelessWidget {
@@ -104,11 +117,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       DoorStepRemoteDataSource(sl<ApiClient>());
   final VehiclesRepository _vehiclesRepository = sl<VehiclesRepository>();
   final RazorpayCheckoutService _razorpay = RazorpayCheckoutService();
-  final GooglePlacesService _placesService = GooglePlacesService();
-  final TextEditingController _searchController = TextEditingController();
-  final FocusNode _searchFocus = FocusNode();
-  GoogleMapController? _mapController;
-  Timer? _searchDebounce;
 
   bool _placingOrder = false;
   bool _loadingVehicles = true;
@@ -126,18 +134,11 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     ),
   ];
   DoorstepCatalogCategory _selectedCatalog = DoorstepCatalogCategory.all;
-  double? _latitude;
-  double? _longitude;
-  String _currentLocationLabel = '';
-  List<PlaceSuggestion> _searchSuggestions = <PlaceSuggestion>[];
-  bool _searchingPlaces = false;
   Map<String, dynamic>? _pendingPaymentBooking;
 
   @override
   void initState() {
     super.initState();
-    _searchController.addListener(_onSearchFieldChanged);
-    _initLocation();
     _loadVehicles();
     _loadPackages();
     _checkPendingPayment();
@@ -178,32 +179,11 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     } catch (_) {}
   }
 
-  void _onSearchFieldChanged() {
-    if (mounted) setState(() {});
-  }
-
   @override
   void dispose() {
-    _searchDebounce?.cancel();
-    _searchController.removeListener(_onSearchFieldChanged);
-    _searchController.dispose();
-    _searchFocus.dispose();
-    _mapController?.dispose();
     _razorpay.dispose();
     super.dispose();
   }
-
-  LatLng get _mapCenter => LatLng(
-        _latitude ?? 13.085274,
-        _longitude ?? 80.170185,
-      );
-
-  Set<Marker> get _mapMarkers => <Marker>{
-        Marker(
-          markerId: const MarkerId('doorstep_location'),
-          position: _mapCenter,
-        ),
-      };
 
   List<DoorstepPackage> get _visiblePackages {
     if (_selectedCatalog == DoorstepCatalogCategory.all) {
@@ -242,156 +222,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(content: Text(message)),
     );
-  }
-
-  void _syncSearchField(String label) {
-    if (!_searchFocus.hasFocus) {
-      _searchController.text = label;
-    }
-  }
-
-  void _onSearchChanged(String query) {
-    _searchDebounce?.cancel();
-    final trimmed = query.trim();
-    if (trimmed.length < 2) {
-      setState(() {
-        _searchSuggestions = <PlaceSuggestion>[];
-        _searchingPlaces = false;
-      });
-      return;
-    }
-
-    _searchDebounce = Timer(const Duration(milliseconds: 350), () {
-      _fetchPlaceSuggestions(trimmed);
-    });
-  }
-
-  Future<void> _fetchPlaceSuggestions(String query) async {
-    setState(() => _searchingPlaces = true);
-    try {
-      final results = await _placesService.autocomplete(
-        query,
-        bias: _mapCenter,
-      );
-      if (!mounted) return;
-      setState(() {
-        _searchSuggestions = results;
-        _searchingPlaces = false;
-      });
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _searchSuggestions = <PlaceSuggestion>[];
-        _searchingPlaces = false;
-      });
-    }
-  }
-
-  Future<void> _selectPlaceSuggestion(PlaceSuggestion suggestion) async {
-    _searchFocus.unfocus();
-    setState(() {
-      _searchSuggestions = <PlaceSuggestion>[];
-      _searchController.text = suggestion.description;
-    });
-
-    final details = await _placesService.placeDetails(suggestion.placeId);
-    if (!mounted || details == null) return;
-
-    final latLng = details.latLng;
-    setState(() {
-      _latitude = latLng.latitude;
-      _longitude = latLng.longitude;
-      _currentLocationLabel = details.address.isNotEmpty
-          ? details.address
-          : suggestion.description;
-      _searchController.text = _currentLocationLabel;
-    });
-    await _mapController?.animateCamera(
-      CameraUpdate.newLatLngZoom(latLng, 15),
-    );
-  }
-
-  void _clearSearch() {
-    _searchController.clear();
-    setState(() {
-      _searchSuggestions = <PlaceSuggestion>[];
-      _searchingPlaces = false;
-    });
-  }
-
-  Future<void> _initLocation() async {
-    await _moveToCurrentLocation();
-  }
-
-  Future<void> _moveToCurrentLocation() async {
-    try {
-      var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied) {
-        permission = await Geolocator.requestPermission();
-      }
-      if (permission == LocationPermission.denied ||
-          permission == LocationPermission.deniedForever) {
-        return;
-      }
-      final position = await Geolocator.getCurrentPosition();
-      if (!mounted) return;
-      final latLng = LatLng(position.latitude, position.longitude);
-      setState(() {
-        _latitude = latLng.latitude;
-        _longitude = latLng.longitude;
-      });
-      _mapController?.animateCamera(CameraUpdate.newLatLng(latLng));
-      await _reverseGeocode(latLng);
-    } catch (_) {}
-  }
-
-  Future<void> _reverseGeocode(LatLng latLng) async {
-    try {
-      final places = await placemarkFromCoordinates(
-        latLng.latitude,
-        latLng.longitude,
-      );
-      if (!mounted) return;
-      if (places.isNotEmpty) {
-        final place = places.first;
-        final parts = <String>[
-          if ((place.street ?? '').isNotEmpty) place.street!,
-          if ((place.subLocality ?? '').isNotEmpty) place.subLocality!,
-          if ((place.locality ?? '').isNotEmpty) place.locality!,
-          if ((place.administrativeArea ?? '').isNotEmpty)
-            place.administrativeArea!,
-          if ((place.postalCode ?? '').isNotEmpty) place.postalCode!,
-        ];
-        setState(() {
-          _currentLocationLabel = parts.join(', ');
-        });
-        _syncSearchField(_currentLocationLabel);
-      } else {
-        setState(() {
-          _currentLocationLabel =
-              '${latLng.latitude.toStringAsFixed(5)}, ${latLng.longitude.toStringAsFixed(5)}';
-        });
-        _syncSearchField(_currentLocationLabel);
-      }
-    } catch (_) {
-      if (!mounted) return;
-      setState(() {
-        _currentLocationLabel =
-            '${latLng.latitude.toStringAsFixed(5)}, ${latLng.longitude.toStringAsFixed(5)}';
-      });
-      _syncSearchField(_currentLocationLabel);
-    }
-  }
-
-  Future<void> _onMapTap(LatLng latLng) async {
-    setState(() {
-      _searchSuggestions = <PlaceSuggestion>[];
-    });
-    setState(() {
-      _latitude = latLng.latitude;
-      _longitude = latLng.longitude;
-    });
-    await _reverseGeocode(latLng);
   }
 
   Future<void> _loadVehicles({bool isRefresh = false}) async {
@@ -452,30 +282,85 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     if (parts.isNotEmpty) {
       return parts.join(', ');
     }
-    if (_currentLocationLabel.isNotEmpty) {
-      return _currentLocationLabel;
+    return 'Registered vehicle parking location';
+  }
+
+  VehicleItem? _vehicleForCategory(DoorstepCatalogCategory category) {
+    final selected = _selectedVehicle;
+    if (selected != null && _vehicleMatchesCategory(selected, category)) {
+      return selected;
     }
-    return 'Current doorstep location will be confirmed before service.';
+    for (final vehicle in _vehicles) {
+      if (_vehicleMatchesCategory(vehicle, category)) return vehicle;
+    }
+    return null;
+  }
+
+  Future<bool> _openAddVehicle({DoorstepCatalogCategory? category}) async {
+    final previousIds = _vehicles.map((vehicle) => vehicle.id).toSet();
+    final previousSelectedId = _selectedVehicle?.id;
+    final added = await context.push<bool>(
+      '/add-vehicle',
+      extra: AddVehicleArgs(
+        preselectedCategory:
+            category == DoorstepCatalogCategory.bikeWash ? 'bike' : null,
+      ),
+    );
+    if (added != true || !mounted) return false;
+
+    await _loadVehicles(isRefresh: true);
+    if (!mounted) return false;
+
+    final newVehicles =
+        _vehicles.where((vehicle) => !previousIds.contains(vehicle.id));
+    final preferred = newVehicles
+        .where((vehicle) => _vehicleMatchesCategory(
+              vehicle,
+              category ?? DoorstepCatalogCategory.all,
+            ))
+        .firstOrNull;
+    final fallback = _vehicles
+        .where((vehicle) => vehicle.id == previousSelectedId)
+        .firstOrNull;
+    setState(() {
+      _selectedVehicle = preferred ??
+          newVehicles.firstOrNull ??
+          fallback ??
+          _selectedVehicle;
+    });
+    return true;
   }
 
   Future<void> _startBookingFlow(DoorstepPackage package) async {
-    if (_selectedVehicle == null) {
-      _showMessage('Please add a vehicle first');
-      return;
+    if (_loadingVehicles) return;
+
+    final vehicle = _vehicleForCategory(package.category);
+    if (vehicle != null && vehicle.id != _selectedVehicle?.id) {
+      setState(() => _selectedVehicle = vehicle);
     }
 
-    final confirmed = await showModalBottomSheet<bool>(
+    final action = await showModalBottomSheet<_PackageSheetAction>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
       backgroundColor: Colors.transparent,
       builder: (context) => _PackageDetailSheet(
         package: package,
-        vehicle: _selectedVehicle!,
-        address: _bookingAddressForVehicle(_selectedVehicle!),
+        vehicle: vehicle,
+        address: vehicle == null ? '' : _bookingAddressForVehicle(vehicle),
       ),
     );
-    if (confirmed != true || !mounted) return;
+    if (!mounted) return;
+    if (action == _PackageSheetAction.addVehicle) {
+      final added = await _openAddVehicle(category: package.category);
+      if (added && mounted && _vehicleForCategory(package.category) != null) {
+        await _startBookingFlow(package);
+      }
+      return;
+    }
+    if (action != _PackageSheetAction.confirm || _selectedVehicle == null) {
+      return;
+    }
 
     final addOns =
         await showModalBottomSheet<List<DoorstepAddOn>>(
@@ -497,9 +382,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
         package: package,
         addOns: addOns,
         vehicle: _selectedVehicle!,
-        currentLocationLabel: _currentLocationLabel,
-        currentLat: _latitude,
-        currentLng: _longitude,
       ),
     );
     if (draft == null || !mounted) return;
@@ -557,8 +439,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       'scheduleDate': scheduleDate,
       'scheduleTime': draft.timeSlot,
       'address': _bookingAddressForVehicle(_selectedVehicle!),
-      'latitude': '${_latitude ?? 0}',
-      'longitude': '${_longitude ?? 0}',
     };
 
     if (_pendingPaymentBooking != null) {
@@ -606,8 +486,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
       final effectiveAddress = draft.selectedAddress.isNotEmpty
           ? draft.selectedAddress
           : orderFields['address']!;
-      final effectiveLat = draft.selectedLat ?? _latitude ?? 13.0827;
-      final effectiveLng = draft.selectedLng ?? _longitude ?? 80.2707;
 
       final onDemandRes = await sl<ApiClient>().dio.post<dynamic>(
         '${AppUrls.apiHost}/api/customer/on-demand/book',
@@ -617,9 +495,9 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
           'package_type': package.name,
           'service_title': orderFields['packType'],
           'vehicle_id': orderFields['vehicleId'],
-          'customer_lat': effectiveLat,
-          'customer_lng': effectiveLng,
-          'address': effectiveAddress,
+          'address': effectiveAddress == 'Registered vehicle parking location'
+              ? ''
+              : effectiveAddress,
           'total_amount': inclusiveTotal,
           'payment_mode': paymentModeStr,
         },
@@ -784,8 +662,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
                 physics: const AlwaysScrollableScrollPhysics(),
                 padding: const EdgeInsets.fromLTRB(14, 10, 14, 20),
                 children: <Widget>[
-                  _buildMapSection(),
-                  const SizedBox(height: 16),
                   _buildVehicleSection(),
                   const SizedBox(height: 16),
                   _buildCategorySection(),
@@ -879,235 +755,6 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
     );
   }
 
-  Widget _buildMapSection() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Text(
-          'Service Location',
-          style: AppTypography.quicksand(
-            fontSize: 15,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Material(
-          elevation: 2,
-          shadowColor: AppColors.shadowLight,
-          borderRadius: BorderRadius.circular(12),
-          color: AppColors.white,
-          child: TextField(
-            controller: _searchController,
-            focusNode: _searchFocus,
-            onChanged: _onSearchChanged,
-            textInputAction: TextInputAction.search,
-            onSubmitted: (value) {
-              if (_searchSuggestions.isNotEmpty) {
-                _selectPlaceSuggestion(_searchSuggestions.first);
-              } else if (value.trim().length >= 2) {
-                _fetchPlaceSuggestions(value.trim());
-              }
-            },
-            style: AppTypography.dmSans(
-              fontSize: 14,
-              color: AppColors.grey800,
-            ),
-            decoration: InputDecoration(
-              hintText: 'Search area, street, or place name',
-              hintStyle: AppTypography.dmSans(
-                fontSize: 14,
-                color: AppColors.grey500,
-              ),
-              prefixIcon: const Icon(
-                Icons.search,
-                color: AppColors.primary,
-                size: 22,
-              ),
-              suffixIcon: _searchingPlaces
-                  ? const Padding(
-                      padding: EdgeInsets.all(12),
-                      child: SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      ),
-                    )
-                  : (_searchController.text.isNotEmpty
-                      ? IconButton(
-                          onPressed: _clearSearch,
-                          icon: const Icon(
-                            Icons.close,
-                            color: AppColors.grey600,
-                            size: 20,
-                          ),
-                        )
-                      : null),
-              filled: true,
-              fillColor: AppColors.white,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 14,
-              ),
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: const BorderSide(color: AppColors.grey200),
-              ),
-              enabledBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: const BorderSide(color: AppColors.grey200),
-              ),
-              focusedBorder: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-                borderSide: const BorderSide(color: AppColors.primary),
-              ),
-            ),
-          ),
-        ),
-        if (_searchSuggestions.isNotEmpty)
-          Container(
-            margin: const EdgeInsets.only(top: 6),
-            constraints: const BoxConstraints(maxHeight: 180),
-            decoration: BoxDecoration(
-              color: AppColors.white,
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppColors.grey200),
-              boxShadow: const <BoxShadow>[
-                BoxShadow(
-                  color: AppColors.shadowLight,
-                  blurRadius: 8,
-                  offset: Offset(0, 2),
-                ),
-              ],
-            ),
-            child: ListView.separated(
-              shrinkWrap: true,
-              padding: EdgeInsets.zero,
-              itemCount: _searchSuggestions.length,
-              separatorBuilder: (_, __) => const Divider(
-                height: 1,
-                color: AppColors.grey200,
-              ),
-              itemBuilder: (context, index) {
-                final suggestion = _searchSuggestions[index];
-                return ListTile(
-                  dense: true,
-                  contentPadding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 2,
-                  ),
-                  leading: const Icon(
-                    Icons.place_outlined,
-                    color: AppColors.primary,
-                    size: 20,
-                  ),
-                  title: Text(
-                    suggestion.mainText,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: AppTypography.dmSans(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
-                      color: AppColors.grey800,
-                    ),
-                  ),
-                  subtitle: suggestion.secondaryText.isEmpty
-                      ? null
-                      : Text(
-                          suggestion.secondaryText,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: AppTypography.dmSans(
-                            fontSize: 12,
-                            color: AppColors.grey600,
-                          ),
-                        ),
-                  onTap: () => _selectPlaceSuggestion(suggestion),
-                );
-              },
-            ),
-          ),
-        const SizedBox(height: 10),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: SizedBox(
-            height: 220,
-            width: double.infinity,
-            child: Stack(
-              children: <Widget>[
-                GoogleMap(
-                  initialCameraPosition: CameraPosition(
-                    target: _mapCenter,
-                    zoom: 14,
-                  ),
-                  onMapCreated: (controller) => _mapController = controller,
-                  markers: _mapMarkers,
-                  onTap: _onMapTap,
-                  myLocationEnabled: true,
-                  myLocationButtonEnabled: false,
-                  zoomControlsEnabled: false,
-                  compassEnabled: false,
-                  mapToolbarEnabled: false,
-                ),
-                Positioned(
-                  left: 10,
-                  right: 52,
-                  bottom: 10,
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: AppColors.white.withValues(alpha: 0.96),
-                      borderRadius: BorderRadius.circular(12),
-                      boxShadow: const <BoxShadow>[
-                        BoxShadow(
-                          color: AppColors.shadowLight,
-                          blurRadius: 8,
-                          offset: Offset(0, 2),
-                        ),
-                      ],
-                    ),
-                    child: Text(
-                      _currentLocationLabel.isEmpty
-                          ? 'Tap map or use GPS to set location'
-                          : _currentLocationLabel,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: AppTypography.dmSans(
-                        fontSize: 12,
-                        color: AppColors.grey700,
-                        height: 1.3,
-                      ),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  top: 8,
-                  right: 8,
-                  child: Material(
-                    color: AppColors.white,
-                    shape: const CircleBorder(),
-                    elevation: 2,
-                    child: IconButton(
-                      onPressed: _moveToCurrentLocation,
-                      icon: const Icon(
-                        Icons.my_location,
-                        color: AppColors.primary,
-                        size: 22,
-                      ),
-                      visualDensity: VisualDensity.compact,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildVehicleSection() {
     if (_loadingVehicles && _vehicles.isEmpty) {
       return Padding(
@@ -1147,7 +794,7 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
             ),
             const SizedBox(height: 14),
             FilledButton(
-              onPressed: () => context.push('/map-add-vehicle'),
+              onPressed: () => _openAddVehicle(category: _selectedCatalog),
               style: FilledButton.styleFrom(
                 backgroundColor: AppColors.primary,
                 foregroundColor: AppColors.white,
@@ -1174,7 +821,7 @@ class _DoorStepServicePageState extends State<DoorStepServicePage> {
               ),
             ),
             TextButton(
-              onPressed: () => context.push('/map-add-vehicle'),
+              onPressed: () => _openAddVehicle(category: _selectedCatalog),
               child: const Text('Add Vehicle'),
             ),
           ],
@@ -1604,11 +1251,17 @@ class _PackageDetailSheet extends StatelessWidget {
   });
 
   final DoorstepPackage package;
-  final VehicleItem vehicle;
+  final VehicleItem? vehicle;
   final String address;
 
   @override
   Widget build(BuildContext context) {
+    final vehicle = this.vehicle;
+    final vehicleKind = package.category == DoorstepCatalogCategory.bikeWash
+        ? 'bike'
+        : package.category == DoorstepCatalogCategory.all
+            ? 'vehicle'
+            : 'car';
     return _BottomSheetContainer(
       child: SingleChildScrollView(
         child: Column(
@@ -1657,6 +1310,33 @@ class _PackageDetailSheet extends StatelessWidget {
               _InfoBanner(text: package.note!),
             ],
             const SizedBox(height: 18),
+            if (vehicle == null)
+              _SoftCard(
+                child: Column(
+                  children: <Widget>[
+                    Image.asset('assets/images/tyre.png', height: 100),
+                    const SizedBox(height: 8),
+                    Text(
+                      'No $vehicleKind added yet',
+                      style: AppTypography.quicksand(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.grey800,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Add a $vehicleKind to continue with this service.',
+                      textAlign: TextAlign.center,
+                      style: AppTypography.dmSans(
+                        fontSize: 13,
+                        color: AppColors.grey600,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            else
             _SoftCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1694,7 +1374,12 @@ class _PackageDetailSheet extends StatelessWidget {
             SizedBox(
               width: double.infinity,
               child: FilledButton(
-                onPressed: () => Navigator.pop(context, true),
+                onPressed: () => Navigator.pop(
+                  context,
+                  vehicle == null
+                      ? _PackageSheetAction.addVehicle
+                      : _PackageSheetAction.confirm,
+                ),
                 style: FilledButton.styleFrom(
                   backgroundColor: AppColors.primary,
                   foregroundColor: AppColors.white,
@@ -1704,7 +1389,7 @@ class _PackageDetailSheet extends StatelessWidget {
                   ),
                 ),
                 child: Text(
-                  'Confirm',
+                  vehicle == null ? 'Add vehicle' : 'Confirm',
                   style: AppTypography.quicksand(
                     fontSize: 17,
                     fontWeight: FontWeight.w700,
@@ -1922,17 +1607,11 @@ class _OrderDetailsSheet extends StatefulWidget {
     required this.package,
     required this.addOns,
     required this.vehicle,
-    this.currentLocationLabel = '',
-    this.currentLat,
-    this.currentLng,
   });
 
   final DoorstepPackage package;
   final List<DoorstepAddOn> addOns;
   final VehicleItem vehicle;
-  final String currentLocationLabel;
-  final double? currentLat;
-  final double? currentLng;
 
   @override
   State<_OrderDetailsSheet> createState() => _OrderDetailsSheetState();
@@ -1944,7 +1623,6 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
   late DateTime _selectedDate;
   String? _selectedTime;
   final DoorstepPaymentMode _paymentMode = DoorstepPaymentMode.online;
-  bool _useCurrentLocation = false;
 
   @override
   void initState() {
@@ -1969,9 +1647,6 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
     final savedVehicleAddress = vehicleAddressParts.isNotEmpty
         ? vehicleAddressParts.join(', ')
         : 'Registered vehicle parking location';
-    final currentGpsAddress = widget.currentLocationLabel.isNotEmpty
-        ? widget.currentLocationLabel
-        : 'Current device GPS location';
 
     return _BottomSheetContainer(
       child: SingleChildScrollView(
@@ -2152,109 +1827,43 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
               ),
             ),
             const SizedBox(height: 8),
-            InkWell(
-              onTap: () => setState(() => _useCurrentLocation = false),
-              borderRadius: BorderRadius.circular(12),
-              child: Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: !_useCurrentLocation ? const Color(0xFFF0FDF4) : AppColors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: !_useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey300,
-                    width: !_useCurrentLocation ? 1.5 : 1.0,
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      !_useCurrentLocation ? Icons.radio_button_checked : Icons.radio_button_off,
-                      color: !_useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey400,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 10),
-                    const Icon(Icons.directions_car_rounded, size: 20, color: Color(0xFF166534)),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Vehicle Registered Address',
-                            style: AppTypography.quicksand(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.grey900,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            savedVehicleAddress,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTypography.dmSans(
-                              fontSize: 12,
-                              color: AppColors.grey600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF0FDF4),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFF16A34A), width: 1.5),
               ),
-            ),
-            const SizedBox(height: 8),
-            InkWell(
-              onTap: () => setState(() => _useCurrentLocation = true),
-              borderRadius: BorderRadius.circular(12),
-              child: Container(
-                padding: const EdgeInsets.all(12),
-                decoration: BoxDecoration(
-                  color: _useCurrentLocation ? const Color(0xFFF0FDF4) : AppColors.white,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: _useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey300,
-                    width: _useCurrentLocation ? 1.5 : 1.0,
+              child: Row(
+                children: [
+                  const Icon(Icons.apartment_rounded, size: 20, color: Color(0xFF166534)),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Vehicle Registered Address',
+                          style: AppTypography.quicksand(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.grey900,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          savedVehicleAddress,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: AppTypography.dmSans(
+                            fontSize: 12,
+                            color: AppColors.grey600,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      _useCurrentLocation ? Icons.radio_button_checked : Icons.radio_button_off,
-                      color: _useCurrentLocation ? const Color(0xFF16A34A) : AppColors.grey400,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 10),
-                    const Icon(Icons.my_location_rounded, size: 20, color: Color(0xFF166534)),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'My Current Location (GPS)',
-                            style: AppTypography.quicksand(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: AppColors.grey900,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            currentGpsAddress,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: AppTypography.dmSans(
-                              fontSize: 12,
-                              color: AppColors.grey600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+                ],
               ),
             ),
             const SizedBox(height: 16),
@@ -2319,7 +1928,7 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
                         ),
                         const SizedBox(height: 4),
                         Text(
-                          'No payment required now. You only pay ₹$inclusiveTotal online after a nearby partner accepts your request. If no partner accepts, you are not charged.',
+                          'No payment required now. You only pay ₹$inclusiveTotal online after a partner at your apartment accepts your request. If no partner accepts, you are not charged.',
                           style: AppTypography.dmSans(
                             fontSize: 12,
                             color: const Color(0xFF15803D),
@@ -2345,10 +1954,7 @@ class _OrderDetailsSheetState extends State<_OrderDetailsSheet> {
                           timeSlot: _selectedTime!,
                           paymentMode: _paymentMode,
                           addOns: widget.addOns,
-                          useCurrentLocation: _useCurrentLocation,
-                          selectedAddress: _useCurrentLocation ? currentGpsAddress : savedVehicleAddress,
-                          selectedLat: _useCurrentLocation ? widget.currentLat : null,
-                          selectedLng: _useCurrentLocation ? widget.currentLng : null,
+                          selectedAddress: savedVehicleAddress,
                         ),
                       ),
                 style: FilledButton.styleFrom(
@@ -2563,7 +2169,7 @@ class _OrderPreviewSheet extends StatelessWidget {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      'Zero charge upfront. You only pay ₹${breakdown.total} online once a nearby partner accepts.',
+                      'Zero charge upfront. You only pay ₹${breakdown.total} online once a partner at your apartment accepts.',
                       style: AppTypography.dmSans(
                         fontSize: 12,
                         color: const Color(0xFF15803D),

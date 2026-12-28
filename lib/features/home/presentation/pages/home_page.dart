@@ -236,7 +236,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 _ServiceCardData(
                   id: 'on_demand_history',
                   title: 'On-Demand History',
-                  imageAsset: 'assets/images/orders.png',
+                  imageAsset: 'assets/images/on_demand_history.png',
                 ),
               ],
               onTap: _onServiceTap,
@@ -337,10 +337,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } else {
       switch (status) {
         case 'searching':
-          statusText = 'Searching for nearby partner...';
+          statusText = 'Waiting for apartment partner...';
           statusBg = const Color(0xFFFEF3C7);
           statusColor = const Color(0xFFB45309);
-          iconData = Icons.radar_rounded;
+          iconData = Icons.apartment_rounded;
           break;
         case 'assigned':
         case 'on_the_way':
