@@ -358,7 +358,6 @@ class _OnDemandTrackingPageState extends State<OnDemandTrackingPage> {
         description: widget.args.serviceTitle,
         email: email,
         contact: mobile,
-        customerId: customerId,
         orderId: rzpOrderId,
         extraNotes: {
           'customer_id': customerId,

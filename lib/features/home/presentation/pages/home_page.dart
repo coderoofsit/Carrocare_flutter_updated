@@ -350,7 +350,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           iconData = Icons.directions_car_filled_rounded;
           break;
         case 'arrived':
-          statusText = 'Partner Arrived! Share OTP to start';
+          statusText = 'Arrived! Share OTP';
           statusBg = const Color(0xFFDCFCE7);
           statusColor = const Color(0xFF15803D);
           iconData = Icons.pin_drop_rounded;
@@ -455,18 +455,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 const SizedBox(height: 10),
                 Row(
                   children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: statusBg,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        statusText,
-                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: statusColor),
+                    Expanded(
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: statusBg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            statusText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: statusColor),
+                          ),
+                        ),
                       ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 8),
                     if (!isPendingPayment && startOtp != null && startOtp.isNotEmpty) ...[
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
